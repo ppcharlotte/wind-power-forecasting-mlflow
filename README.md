@@ -142,11 +142,3 @@ The script also prints the selected model, test metrics, and first ten future pr
     ├── weather.csv    # Historical weather inputs
     └── future.csv     # Weather inputs for forecasting
 ```
-
-## Scope and Limitations
-
-This repository implements a local training and model-registration workflow. The training script does not start a prediction API; model serving is a separate step.
-
-Missing training rows are dropped rather than imputed. A persistence baseline and additional historical-window comparisons would strengthen the evaluation. A local API call was reported to return a prediction successfully; reproducible serving instructions and its exact run linkage remain separate from the reference results above. Chronological splitting preserves temporal order, but operational use also requires checking forecast issue times and target-window alignment against the actual prediction horizon.
-
-The full training search has not been rerun as part of preparing this public copy. Report quantitative performance from a reproducible run with its configuration and artifacts.
