@@ -48,10 +48,10 @@ def create_eda_plots(joined_dfs):
     """
     fig, ax = plt.subplots(1, 3, figsize=(25, 4))
 
-    # Speed and Power for the last 7 days
-    ax[0].plot(joined_dfs["Speed"].tail(int(7 * 24 / 3)), label="Speed", color="blue")
-    ax[0].plot(joined_dfs["Total"].tail(int(7 * 24 / 3)), label="Power", color="tab:red")
-    ax[0].set_title("Windspeed & Power Generation over last 7 days")
+    # Speed and Power for the last 30 days
+    ax[0].plot(joined_dfs["Speed"].tail(int(30 * 24 / 3)), label="Speed", color="blue")
+    ax[0].plot(joined_dfs["Total"].tail(int(30 * 24 / 3)), label="Power", color="tab:red")
+    ax[0].set_title("Windspeed & Power Generation over last 30 days")
     ax[0].set_xlabel("Time")
     ax[0].tick_params(axis="x", labelrotation=45)
     ax[0].set_ylabel("Windspeed [m/s], Power [MW]")
@@ -156,8 +156,95 @@ class WindFeatureTransformer(BaseEstimator, TransformerMixin):
         }, index=X.index)
 
 
+class WindMissingValueTransformer(BaseEstimator, TransformerMixin):
+    """Training-only fallback; temporal donors must be explicitly supplied."""
+
+    def fit(self, X, y=None):
+        self.speed_median_ = X["Speed"].median()
+        modes = X["Direction"].mode()
+        if pd.isna(self.speed_median_) or modes.empty:
+            raise ValueError("Training data must contain observed Speed and Direction.")
+        self.direction_mode_ = modes.iloc[0]
+        return self
+
+    def transform(self, X):
+        result = X.copy()
+        result["Speed"] = result["Speed"].fillna(self.speed_median_)
+        result["Direction"] = result["Direction"].fillna(self.direction_mode_)
+        return result
+
+    def transform_with_context(self, X, available_context):
+        """Context contains only original observations/forecasts known at issue time.
+
+        A later valid time is allowed only for a forecast already available at
+        issue time. Merely passing a timestamped prediction batch is not consent
+        to use its later observations. No donors are retained between requests.
+        """
+        result = X.copy()
+        # An all-missing column is float64; object dtype lets compass labels be written back.
+        result["Direction"] = result["Direction"].astype(object)
+        if not isinstance(X.index, pd.DatetimeIndex) or not isinstance(
+            available_context.index, pd.DatetimeIndex
+        ):
+            return self.transform(result)
+        if (X.index.hasnans or available_context.index.hasnans
+                or not available_context.index.is_unique
+                or X.index.tz != available_context.index.tz):
+            raise ValueError("Context needs unique valid timestamps and matching timezones.")
+        context = available_context.sort_index()
+        for column in ("Speed", "Direction"):
+            donors = context[column].dropna()
+            if column == "Direction":
+                donors = donors.map(WindFeatureTransformer.direction_to_degrees).dropna()
+            for position in np.flatnonzero(result[column].isna().to_numpy()):
+                stamp = X.index[position]
+                left = donors.loc[donors.index <= stamp]
+                right = donors.loc[donors.index >= stamp]
+                value = None
+                if not left.empty and left.index[-1] == stamp:
+                    value = left.iloc[-1]
+                elif not left.empty and not right.empty:
+                    span = right.index[0] - left.index[-1]
+                    if span <= pd.Timedelta(hours=12):
+                        delta = right.iloc[0] - left.iloc[-1]
+                        if column == "Direction":
+                            delta = (delta + 180) % 360 - 180
+                        if column != "Direction" or not np.isclose(abs(delta), 180):
+                            fraction = (stamp - left.index[-1]) / span
+                            value = left.iloc[-1] + fraction * delta
+                if value is None and not left.empty:
+                    if stamp - left.index[-1] <= pd.Timedelta(hours=6):
+                        value = left.iloc[-1]
+                if value is not None:
+                    if column == "Direction":
+                        sector = int(np.floor((value % 360) / 22.5 + .5)) % 16
+                        value = WindFeatureTransformer.directions[sector]
+                    result.iat[position, result.columns.get_loc(column)] = value
+        return self.transform(result)
+
+
+class WindPredictionPipeline(Pipeline):
+    def predict(self, X, available_context=None, **params):
+        """Keep row order; NaN means no prediction for two missing predictors.
+
+        Default inference uses training statistics, even with a DatetimeIndex.
+        Pass available_context explicitly to enable bounded temporal filling.
+        """
+        valid = ~X[["Speed", "Direction"]].isna().all(axis=1).to_numpy()
+        predictions = np.full(len(X), np.nan)
+        if valid.any():
+            inputs = X.iloc[np.flatnonzero(valid)]
+            if available_context is not None:
+                inputs = self.named_steps["missing"].transform_with_context(
+                    inputs, available_context
+                )
+            predictions[valid] = super().predict(inputs, **params)
+        return predictions
+
+
 def make_pipeline(model, feature_mode, polynomial=False, scale=False):
-    steps = [("features", WindFeatureTransformer(mode=feature_mode))]
+    steps = [("missing", WindMissingValueTransformer()),
+             ("features", WindFeatureTransformer(mode=feature_mode))]
 
     if polynomial:
         steps.append(("poly", PolynomialFeatures(include_bias=False)))
@@ -166,7 +253,7 @@ def make_pipeline(model, feature_mode, polynomial=False, scale=False):
         steps.append(("scaler", StandardScaler()))
 
     steps.append(("model", model))
-    return Pipeline(steps)
+    return WindPredictionPipeline(steps)
 
 
 def build_experiments():
@@ -446,7 +533,7 @@ def run_all_experiments():
     final_model = clone(best_model).fit(X, y)
     future_df = read_csv_with_time_index(FUTURE_PATH)
     future_X = future_df[["Speed", "Direction"]]
-    future_df["Predicted_Total"] = final_model.predict(future_X)
+    future_df["Predicted_Total"] = final_model.predict(future_X,available_context=future_X)
     future_df.to_csv(f"{OUTPUT_DIR}/future_predictions.csv", index_label="time")
 
     with mlflow.start_run(run_id=selection_run_ids[best_name]):
